@@ -8,6 +8,9 @@ dependencies = [
     "flask>=3.1.0",
 ]
 
+[project.scripts]
+unicorn = "unicorn.unicorn:main"
+
 [dependency-groups]
 dev = [
     "pylint>=3.3.4",
