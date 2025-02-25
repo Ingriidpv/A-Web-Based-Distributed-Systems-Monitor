@@ -6,6 +6,17 @@ The WSGI server is not complete. Once you complete the WSGI server, you can simp
 
 `python3 -m pip install .`
 
-This builds and installs a package called "unicorn" and you can run unicorn command from the terminal.
+This builds and installs a package called "unicorn" and you can simply run `unicorn` command from the terminal.
+
+However, specific to COP4521 Project Part2, you are installing python3 in `/opt/python3`. Now to run unicorn, you can follow following steps:
+
+1. Ensure if pip is already installed
+    `/opt/python3/bin/python3 -m pip --version`
+2. If not, install it with
+    `/opt/python3/bin/python3 -m ensurepip`
+3. Build your project as a package with
+    `/opt/python3/bin/python3 -m pip install .`
+4. Run your project as a terminal command
+    `/opt/python3/bin/unicorn`
 
 Please fork the repository and start building your first ever WSGI.
