@@ -14,7 +14,7 @@ However, specific to COP4521 Project Part2, you are installing python3 in `/opt/
     `/opt/python3/bin/python3 -m pip --version`
 2. If not, install it with
     `/opt/python3/bin/python3 -m ensurepip`
-3. Build your project as a package with
+3. Make sure you are in base Project Folder. Build your project as a package with
     `/opt/python3/bin/python3 -m pip install .`
 4. Run your project as a terminal command
     `/opt/python3/bin/unicorn`
