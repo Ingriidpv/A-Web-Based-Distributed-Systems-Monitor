@@ -1,22 +1,158 @@
-# Unicorn
+# COP4521 — Web-Based Distributed Systems Monitor
 
-This repository contains a simple structure for a python WSGI server. A simple "Hello, World!" app will be hosted using the WSGI Server.
+A web-based distributed systems monitoring dashboard built with Flask. The application monitors system metrics from multiple machines connected over a private Tailscale network, displaying real-time status information through an HTTPS-secured web interface.
 
-The WSGI server is not complete. Once you complete the WSGI server, you can simply do:
+## Project Structure
 
-`python3 -m pip install .`
+```
+project3/
+├── unicorn/
+│   ├── __init__.py
+│   ├── flask_app.py        # Flask application with dashboard route
+│   └── unicorn.py          # WSGI server entry point
+├── tests/                   # Unit tests
+├── pyproject.toml           # Project metadata and dependencies
+├── uv.lock                  # Dependency lockfile
+├── LICENSE
+└── README.md
+```
 
-This builds and installs a package called "unicorn" and you can simply run `unicorn` command from the terminal.
+## Prerequisites
 
-However, specific to COP4521 Project Part2, you are installing python3 in `/opt/python3`. Now to run unicorn, you can follow following steps:
+- Ubuntu 24.04 (DigitalOcean droplet)
+- Tailscale (joined to the class tailnet)
+- Netdata (installed and configured)
+- pyenv
+- uv
 
-1. Ensure if pip is already installed
-    `/opt/python3/bin/python3 -m pip --version`
-2. If not, install it with
-    `/opt/python3/bin/python3 -m ensurepip`
-3. Make sure you are in base Project Folder. Build your project as a package with
-    `/opt/python3/bin/python3 -m pip install .`
-4. Run your project as a terminal command
-    `/opt/python3/bin/unicorn`
+## Installation
 
-Please fork the repository and start building your first ever WSGI.
+### 1. Install pyenv
+
+Install build dependencies:
+
+```bash
+sudo apt update
+sudo apt install -y make build-essential libssl-dev zlib1g-dev \
+  libbz2-dev libreadline-dev libsqlite3-dev wget curl llvm \
+  libncursesw5-dev xz-utils tk-dev libxml2-dev libxmlsec1-dev \
+  libffi-dev liblzma-dev
+```
+
+Install pyenv:
+
+```bash
+curl https://pyenv.run | bash
+```
+
+Add to `~/.bashrc`:
+
+```bash
+export PYENV_ROOT="$HOME/.pyenv"
+export PATH="$PYENV_ROOT/bin:$PATH"
+eval "$(pyenv init -)"
+```
+
+Reload shell and install Python:
+
+```bash
+source ~/.bashrc
+pyenv install 3.13
+```
+
+### 2. Install uv
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source ~/.bashrc
+```
+
+### 3. Clone and set up the project
+
+```bash
+git clone https://gitlab.com/Ingriidpv/project3-cop4521.git
+cd project3
+pyenv local 3.13
+uv sync --all-extras
+```
+
+## Configuration
+
+### Environment Variables
+
+| Variable | Description |
+|----------|-------------|
+| `SECRET_KEY` | Flask secret key for session management |
+
+### Tailscale
+
+The application reads peers directly from `tailscale status --json`. Ensure your server is connected to the class tailnet.
+
+### Netdata
+
+Netdata must be configured to accept connections from Tailscale peers. In `/etc/netdata/netdata.conf`:
+
+```ini
+[web]
+    bind to = *
+    allow connections from = localhost 100.*
+```
+
+## Running the Application
+
+### Development
+
+```bash
+uv run python -c "from unicorn.flask_app import app; app.run(host='0.0.0.0', port=5000, debug=True)"
+```
+
+### Production
+
+The application is served via Gunicorn behind Nginx, managed by systemd:
+
+```bash
+sudo systemctl start project3
+sudo systemctl status project3
+```
+
+Gunicorn binds to a Unix socket at `~/project3/project3.sock`, and Nginx proxies HTTPS requests to it.
+
+## Running Tests
+
+```bash
+uv run pytest
+```
+
+With coverage:
+
+```bash
+uv run pytest --cov=unicorn
+```
+
+## Linting
+
+```bash
+uv run pylint unicorn/
+```
+
+## Deployment
+
+The application runs on a DigitalOcean server with the following stack:
+
+- **WSGI Server:** Gunicorn (via systemd service)
+- **Reverse Proxy:** Nginx with HTTPS (Let's Encrypt via Certbot)
+- **Network:** Tailscale mesh VPN for inter-machine communication
+- **Monitoring Agent:** Netdata on port 19999 (Tailscale-only access)
+
+### Accessing the Dashboard
+
+Visit `https://ip22e.me` to view the distributed systems monitor dashboard.
+
+## Security
+
+- HTTPS enforced via Certbot/Let's Encrypt
+- HTTP requests redirect to HTTPS
+- Security headers configured in Nginx (Mozilla Observatory score: 80+)
+- Server hardened with Lynis (score: 85+)
+- Netdata accessible only from Tailscale IPs and localhost
+- SSH on port 2048 with root login disabled
