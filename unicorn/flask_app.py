@@ -8,7 +8,7 @@ TEMPLATE = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>TailScale Peer Connectivity</title>
+    <title>COP4521 Distributed Systems Monitor</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }
         h1 { color: #333; }
@@ -30,7 +30,7 @@ TEMPLATE = """
     </style>
 </head>
 <body>
-    <h1>TailScale Peer Connectivity</h1>
+    <h1>COP4521 Distributed Systems Monitor</h1>
     <p>Machine: {{ my_ip }} ({{ my_hostname }})</p>
 
     <div class="summary">
