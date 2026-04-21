@@ -1,124 +1,115 @@
-import subprocess
-import requests
-from flask import Flask, render_template_string
+"""Flask application factory.
 
-app = Flask(__name__)
-
-TEMPLATE = """
-<!DOCTYPE html>
-<html>
-<head>
-    <title>COP4521 Distributed Systems Monitor</title>
-    <style>
-        body { font-family: Arial, sans-serif; margin: 40px; background: #f5f5f5; }
-        h1 { color: #333; }
-        .summary { margin: 20px 0; }
-        .badge { display: inline-block; padding: 6px 14px; border-radius: 12px; color: white; font-weight: bold; margin-right: 10px; }
-        .badge-online { background: #28a745; }
-        .badge-offline { background: #dc3545; }
-        .badge-total { background: #007bff; }
-        table { border-collapse: collapse; width: 100%; background: white; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-        th, td { padding: 12px 16px; text-align: left; border-bottom: 1px solid #ddd; }
-        th { background: #343a40; color: white; }
-        tr:hover { background: #f1f1f1; }
-        .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
-        .dot-green { background: #28a745; }
-        .dot-red { background: #dc3545; }
-        .tag { padding: 3px 10px; border-radius: 8px; color: white; font-size: 0.85em; font-weight: bold; }
-        .tag-up { background: #28a745; }
-        .tag-down { background: #dc3545; }
-    </style>
-</head>
-<body>
-    <h1>COP4521 Distributed Systems Monitor</h1>
-    <p>Machine: {{ my_ip }} ({{ my_hostname }})</p>
-
-    <div class="summary">
-        <span class="badge badge-online">Online: {{ online }}</span>
-        <span class="badge badge-offline">Offline: {{ offline }}</span>
-        <span class="badge badge-total">Total: {{ total }}</span>
-    </div>
-
-    <table>
-        <tr>
-            <th>Status</th>
-            <th>Tailscale IP</th>
-            <th>Hostname</th>
-            <th>Netdata</th>
-        </tr>
-        {% for peer in peers %}
-        <tr>
-            <td>
-                <span class="dot {{ 'dot-green' if peer.netdata_up else 'dot-red' }}"></span>
-                <span class="tag {{ 'tag-up' if peer.netdata_up else 'tag-down' }}">{{ 'UP' if peer.netdata_up else 'DOWN' }}</span>
-            </td>
-            <td>{{ peer.ip }}</td>
-            <td>{{ peer.hostname }}</td>
-            <td>{{ peer.netdata_info }}</td>
-        </tr>
-        {% endfor %}
-    </table>
-</body>
-</html>
+Uses the factory pattern so we can create different app configurations
+for production vs testing. Extensions (SQLAlchemy, Login, Scheduler)
+are initialized with the app instance inside create_app().
 """
 
-def get_tailscale_peers():
-    result = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True)
-    if result.returncode != 0:
-        return [], "", ""
+import os
+import logging
 
-    import json
-    data = json.loads(result.stdout)
+from flask import Flask
+from flask_login import LoginManager
+from flask_apscheduler import APScheduler
 
-    my_ip = ""
-    my_hostname = ""
-    self_node = data.get("Self", {})
-    if self_node:
-        addrs = self_node.get("TailscaleIPs", [])
-        my_ip = addrs[0] if addrs else ""
-        my_hostname = self_node.get("HostName", "")
+from .models import db, User
+from .auth import auth_bp
+from .api import api_bp
+from .dashboard import dashboard_bp
+from .collector import collect_all_machines
 
-    peers = []
-    peer_map = data.get("Peer", {})
-    for key, peer in peer_map.items():
-        addrs = peer.get("TailscaleIPs", [])
-        ip = addrs[0] if addrs else "unknown"
-        hostname = peer.get("HostName", "unknown")
-        peers.append({"ip": ip, "hostname": hostname})
+login_manager = LoginManager()
+scheduler = APScheduler()
 
-    # Also include self
-    if my_ip:
-        peers.insert(0, {"ip": my_ip, "hostname": my_hostname})
 
-    return peers, my_ip, my_hostname
+def create_app(config=None):
+    """Create and configure the Flask application.
 
-def check_netdata(ip):
-    try:
-        r = requests.get(f"http://{ip}:19999/api/v1/info", timeout=3)
-        if r.status_code == 200:
-            return True, "Responding"
-    except Exception:
-        pass
-    return False, "Unreachable"
+    Args:
+        config: Optional dict of config overrides (used in testing).
 
-@app.route("/")
-def dashboard():
-    peers, my_ip, my_hostname = get_tailscale_peers()
+    Returns:
+        Configured Flask app instance.
+    """
+    app = Flask(__name__,
+                template_folder='templates',
+                static_folder='static')
 
-    for peer in peers:
-        up, info = check_netdata(peer["ip"])
-        peer["netdata_up"] = up
-        peer["netdata_info"] = info
-
-    online = sum(1 for p in peers if p["netdata_up"])
-    offline = len(peers) - online
-    total = len(peers)
-
-    return render_template_string(TEMPLATE,
-        peers=peers,
-        my_ip=my_ip,
-        my_hostname=my_hostname,
-        online=online,
-        offline=offline,
-        total=total
+    # --- Configuration ---
+    app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key-change-me')
+    app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
+        'DATABASE_URL', 'sqlite:///monitor.db'
     )
+    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+
+    # APScheduler config
+    app.config['SCHEDULER_API_ENABLED'] = False  # Don't expose scheduler REST API
+
+    # Apply any test/override config
+    if config:
+        app.config.update(config)
+
+    # --- Initialize extensions ---
+    db.init_app(app)
+    login_manager.init_app(app)
+    login_manager.login_view = 'auth.login'  # Redirect here when @login_required fails
+    login_manager.login_message_category = 'error'
+
+    # --- Register blueprints ---
+    app.register_blueprint(auth_bp)
+    app.register_blueprint(api_bp)
+    app.register_blueprint(dashboard_bp)
+
+    # --- User loader for Flask-Login ---
+    @login_manager.user_loader
+    def load_user(user_id):
+        """Flask-Login calls this on every request to hydrate current_user.
+
+        It receives the user ID that was stored in the session cookie
+        during login_user(), and must return the User object or None.
+        """
+        return db.session.get(User, int(user_id))
+
+    # --- Create tables and seed data ---
+    with app.app_context():
+        init_db(app)
+
+    # --- Start the background scheduler ---
+    # Only start if not in testing mode and not already running
+    if not app.config.get('TESTING') and not scheduler.running:
+        # Add the collection job: runs every 10 minutes
+        scheduler.init_app(app)
+        scheduler.add_job(
+            id='collect_metrics',
+            func=collect_all_machines,
+            args=[app],
+            trigger='interval',
+            minutes=10,
+            max_instances=1,  # Don't stack if a run takes too long
+        )
+        scheduler.start()
+        app.logger.info("Background scheduler started — collecting every 10 minutes")
+
+    return app
+
+
+def init_db(app):
+    """Create database tables and seed an admin user if none exists.
+
+    This runs once at startup. If the admin user already exists, it's a no-op.
+    The default admin credentials should be changed in production.
+    """
+    db.create_all()
+
+    admin = User.query.filter_by(username='admin').first()
+    if not admin:
+        admin = User(username='admin', role='admin')
+        admin.set_password(os.environ.get('ADMIN_PASSWORD', 'admin123'))
+        db.session.add(admin)
+        db.session.commit()
+        app.logger.info("Created default admin user")
+
+
+# Convenience: create a default app instance for Gunicorn
+# Gunicorn loads this as: gunicorn unicorn.flask_app:app
+app = create_app()

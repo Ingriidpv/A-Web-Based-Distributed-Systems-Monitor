@@ -1,0 +1,495 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — COP4521 Monitor{% endblock %}
+
+{% block extra_head %}
+{% if user.is_admin %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<div id="dashboard">
+    <!-- Summary Badges -->
+    <div class="summary-badges" id="summary-badges">
+        <span class="badge badge-online">Online: <span id="count-online">-</span></span>
+        <span class="badge badge-offline">Offline: <span id="count-offline">-</span></span>
+        <span class="badge badge-total">Total: <span id="count-total">-</span></span>
+        {% if user.is_admin %}
+        <button class="btn btn-sm btn-collect" id="btn-collect" onclick="triggerCollection()">
+            Collect Now
+        </button>
+        {% endif %}
+    </div>
+
+    <!-- Layer 1: Cluster Status Table -->
+    <h2>Cluster Status</h2>
+    <table class="status-table" id="status-table">
+        <thead>
+            <tr>
+                <th>Status</th>
+                <th>IP Address</th>
+                <th>Hostname</th>
+                <th>CPU %</th>
+                <th>Memory %</th>
+                <th>Disk I/O (KB/s)</th>
+                <th>Network (kbit/s)</th>
+                <th>Last Seen</th>
+            </tr>
+        </thead>
+        <tbody id="status-tbody">
+            <tr><td colspan="8" class="loading">Loading...</td></tr>
+        </tbody>
+    </table>
+
+    <!-- Layer 2: Per-Machine Gauge Cards -->
+    <h2>Machine Metrics</h2>
+    <div class="card-grid" id="card-grid">
+        <p class="loading">Loading machine cards...</p>
+    </div>
+
+    {% if user.is_admin %}
+    <!-- Layer 3: Admin-Only Sections -->
+    <div class="admin-section">
+        <h2>Historical Trends <span class="admin-badge">ADMIN</span></h2>
+        <div class="time-range-selector">
+            <label>Time Range:</label>
+            <button class="range-btn active" data-range="1h">1H</button>
+            <button class="range-btn" data-range="6h">6H</button>
+            <button class="range-btn" data-range="24h">24H</button>
+            <button class="range-btn" data-range="7d">7D</button>
+            <button class="range-btn" data-range="30d">30D</button>
+        </div>
+        <div id="history-charts"></div>
+
+        <h2>Cluster Comparison <span class="admin-badge">ADMIN</span></h2>
+        <div class="comparison-charts">
+            <div class="chart-container">
+                <canvas id="chart-cpu-comparison"></canvas>
+            </div>
+            <div class="chart-container">
+                <canvas id="chart-mem-comparison"></canvas>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+</div>
+
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+// =========================================================================
+// CONFIGURATION
+// =========================================================================
+const IS_ADMIN = {{ 'true' if user.is_admin else 'false' }};
+const REFRESH_INTERVAL = 15000;  // 15 seconds
+let currentRange = '1h';
+let machineIPs = [];  // Track known machines for history charts
+
+// =========================================================================
+// UTILITY: Draw a circular gauge on a canvas element
+// =========================================================================
+function drawGauge(canvasId, value, maxVal, label, color) {
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const size = canvas.width;
+    const center = size / 2;
+    const radius = center - 15;
+    const pct = Math.min((value || 0) / maxVal, 1);
+
+    ctx.clearRect(0, 0, size, size);
+
+    // Background arc (gray)
+    ctx.beginPath();
+    ctx.arc(center, center, radius, 0.75 * Math.PI, 2.25 * Math.PI);
+    ctx.strokeStyle = '#e0e0e0';
+    ctx.lineWidth = 12;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+
+    // Value arc (colored)
+    if (pct > 0) {
+        ctx.beginPath();
+        const endAngle = 0.75 * Math.PI + (pct * 1.5 * Math.PI);
+        ctx.arc(center, center, radius, 0.75 * Math.PI, endAngle);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 12;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+    }
+
+    // Center text
+    ctx.fillStyle = '#333';
+    ctx.font = 'bold 18px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(value !== null ? Math.round(value) + '%' : 'N/A', center, center - 5);
+
+    ctx.font = '11px Arial';
+    ctx.fillStyle = '#888';
+    ctx.fillText(label, center, center + 18);
+}
+
+// Color based on severity
+function severityColor(pct) {
+    if (pct === null) return '#999';
+    if (pct < 60) return '#28a745';   // green
+    if (pct < 85) return '#ffc107';   // amber
+    return '#dc3545';                  // red
+}
+
+// =========================================================================
+// LAYER 1: Update Cluster Status Table
+// =========================================================================
+function updateStatusTable(machines) {
+    const tbody = document.getElementById('status-tbody');
+    let html = '';
+
+    for (const m of machines) {
+        const dotClass = m.online ? 'dot-green' : 'dot-red';
+        const tagClass = m.online ? 'tag-up' : 'tag-down';
+        const tagText = m.online ? 'UP' : 'DOWN';
+        const cpu = m.cpu_percent !== null ? m.cpu_percent + '%' : '-';
+        const mem = m.mem_percent !== null ? m.mem_percent + '%' : '-';
+        const diskR = m.metrics.disk_read !== null ? m.metrics.disk_read.toFixed(1) : '-';
+        const diskW = m.metrics.disk_write !== null ? m.metrics.disk_write.toFixed(1) : '-';
+        const netR = m.metrics.net_received !== null ? m.metrics.net_received.toFixed(1) : '-';
+        const netS = m.metrics.net_sent !== null ? m.metrics.net_sent.toFixed(1) : '-';
+        const lastSeen = m.last_seen ? new Date(m.last_seen).toLocaleTimeString() : 'N/A';
+
+        html += `<tr>
+            <td><span class="dot ${dotClass}"></span><span class="tag ${tagClass}">${tagText}</span></td>
+            <td>${m.ip}</td>
+            <td>${m.hostname}</td>
+            <td>${cpu}</td>
+            <td>${mem}</td>
+            <td>R: ${diskR} / W: ${diskW}</td>
+            <td>↓ ${netR} / ↑ ${netS}</td>
+            <td>${lastSeen}</td>
+        </tr>`;
+    }
+
+    tbody.innerHTML = html || '<tr><td colspan="8">No machines found</td></tr>';
+}
+
+// =========================================================================
+// LAYER 2: Update Per-Machine Gauge Cards
+// =========================================================================
+function updateMachineCards(machines) {
+    const grid = document.getElementById('card-grid');
+    machineIPs = machines.map(m => m.ip);
+    let html = '';
+
+    for (let i = 0; i < machines.length; i++) {
+        const m = machines[i];
+        const statusClass = m.online ? 'card-online' : 'card-offline';
+
+        html += `<div class="machine-card ${statusClass}">
+            <div class="card-header">
+                <span class="dot ${m.online ? 'dot-green' : 'dot-red'}"></span>
+                <strong>${m.hostname}</strong>
+                <span class="card-ip">${m.ip}</span>
+            </div>`;
+
+        if (!m.online) {
+            html += `<div class="card-error">Machine unreachable${m.error ? ': ' + m.error : ''}</div>`;
+        } else {
+            html += `
+            <div class="gauge-row">
+                <div class="gauge-item"><canvas id="gauge-cpu-${i}" width="100" height="100"></canvas></div>
+                <div class="gauge-item"><canvas id="gauge-mem-${i}" width="100" height="100"></canvas></div>
+            </div>
+            <div class="stat-pills">
+                <span class="pill">Disk R: ${m.metrics.disk_read !== null ? m.metrics.disk_read.toFixed(1) : '-'} KB/s</span>
+                <span class="pill">Disk W: ${m.metrics.disk_write !== null ? m.metrics.disk_write.toFixed(1) : '-'} KB/s</span>
+                <span class="pill">↓ ${m.metrics.net_received !== null ? m.metrics.net_received.toFixed(1) : '-'} kbit/s</span>
+                <span class="pill">↑ ${m.metrics.net_sent !== null ? m.metrics.net_sent.toFixed(1) : '-'} kbit/s</span>
+            </div>`;
+
+            // Admin-only: detailed breakdown
+            if (IS_ADMIN) {
+                html += `
+                <div class="admin-detail">
+                    <div class="detail-section">
+                        <h4>CPU Breakdown</h4>
+                        <span class="detail-item">User: ${m.metrics.cpu_user !== null ? m.metrics.cpu_user.toFixed(1) : '-'}%</span>
+                        <span class="detail-item">System: ${m.metrics.cpu_system !== null ? m.metrics.cpu_system.toFixed(1) : '-'}%</span>
+                        <span class="detail-item">Idle: ${m.metrics.cpu_idle !== null ? m.metrics.cpu_idle.toFixed(1) : '-'}%</span>
+                    </div>
+                    <div class="detail-section">
+                        <h4>Memory Breakdown</h4>
+                        <span class="detail-item">Used: ${formatMiB(m.metrics.mem_used)}</span>
+                        <span class="detail-item">Free: ${formatMiB(m.metrics.mem_free)}</span>
+                        <span class="detail-item">Cached: ${formatMiB(m.metrics.mem_cached)}</span>
+                    </div>
+                </div>`;
+            }
+        }
+
+        html += '</div>';
+    }
+
+    grid.innerHTML = html || '<p>No machines found.</p>';
+
+    // Draw gauges after DOM is updated
+    requestAnimationFrame(() => {
+        for (let i = 0; i < machines.length; i++) {
+            const m = machines[i];
+            if (m.online) {
+                drawGauge(`gauge-cpu-${i}`, m.cpu_percent, 100, 'CPU', severityColor(m.cpu_percent));
+                drawGauge(`gauge-mem-${i}`, m.mem_percent, 100, 'Memory', severityColor(m.mem_percent));
+            }
+        }
+    });
+}
+
+function formatMiB(val) {
+    if (val === null || val === undefined) return '-';
+    if (val > 1024) return (val / 1024).toFixed(1) + ' GiB';
+    return val.toFixed(0) + ' MiB';
+}
+
+// =========================================================================
+// MAIN DATA FETCH: polls /api/realtime
+// =========================================================================
+async function fetchRealtime() {
+    try {
+        const resp = await fetch('/api/realtime');
+        if (!resp.ok) throw new Error('API error');
+        const data = await resp.json();
+
+        // Update summary badges
+        document.getElementById('count-online').textContent = data.summary.online;
+        document.getElementById('count-offline').textContent = data.summary.offline;
+        document.getElementById('count-total').textContent = data.summary.total;
+
+        // Update table and cards
+        updateStatusTable(data.machines);
+        updateMachineCards(data.machines);
+    } catch (err) {
+        console.error('Failed to fetch realtime data:', err);
+    }
+}
+
+// =========================================================================
+// ADMIN: Historical Charts
+// =========================================================================
+let historyCharts = {};  // Chart.js instances, keyed by IP
+
+async function fetchHistory() {
+    if (!IS_ADMIN || machineIPs.length === 0) return;
+
+    const container = document.getElementById('history-charts');
+    // Create chart containers if they don't exist yet
+    for (const ip of machineIPs) {
+        const safeId = ip.replace(/\./g, '-');
+        if (!document.getElementById(`history-card-${safeId}`)) {
+            const card = document.createElement('div');
+            card.className = 'history-card';
+            card.id = `history-card-${safeId}`;
+            card.innerHTML = `
+                <h3>${ip}</h3>
+                <div class="chart-tabs">
+                    <button class="tab-btn active" onclick="switchTab('${safeId}', 'cpu-mem')">CPU/Memory</button>
+                    <button class="tab-btn" onclick="switchTab('${safeId}', 'disk')">Disk I/O</button>
+                    <button class="tab-btn" onclick="switchTab('${safeId}', 'net')">Network</button>
+                </div>
+                <div class="tab-content" id="tab-cpu-mem-${safeId}" style="display:block">
+                    <canvas id="chart-cpu-mem-${safeId}"></canvas>
+                </div>
+                <div class="tab-content" id="tab-disk-${safeId}" style="display:none">
+                    <canvas id="chart-disk-${safeId}"></canvas>
+                </div>
+                <div class="tab-content" id="tab-net-${safeId}" style="display:none">
+                    <canvas id="chart-net-${safeId}"></canvas>
+                </div>
+            `;
+            container.appendChild(card);
+        }
+    }
+
+    // Fetch data and render charts for each machine
+    for (const ip of machineIPs) {
+        try {
+            const resp = await fetch(`/api/history/${ip}?range=${currentRange}`);
+            if (!resp.ok) continue;
+            const data = await resp.json();
+            renderHistoryCharts(ip, data.data);
+        } catch (err) {
+            console.error(`Failed to fetch history for ${ip}:`, err);
+        }
+    }
+}
+
+function renderHistoryCharts(ip, snapshots) {
+    const safeId = ip.replace(/\./g, '-');
+    const labels = snapshots.map(s => new Date(s.timestamp).toLocaleString());
+
+    // CPU/Memory chart
+    createOrUpdateChart(`chart-cpu-mem-${safeId}`, {
+        labels,
+        datasets: [
+            { label: 'CPU User %', data: snapshots.map(s => s.cpu_user), borderColor: '#007bff', fill: false, tension: 0.3 },
+            { label: 'CPU System %', data: snapshots.map(s => s.cpu_system), borderColor: '#fd7e14', fill: false, tension: 0.3 },
+            { label: 'Memory Used (MiB)', data: snapshots.map(s => s.mem_used), borderColor: '#28a745', fill: false, tension: 0.3, yAxisID: 'y1' },
+        ]
+    }, true);
+
+    // Disk I/O chart
+    createOrUpdateChart(`chart-disk-${safeId}`, {
+        labels,
+        datasets: [
+            { label: 'Read KB/s', data: snapshots.map(s => s.disk_read), borderColor: '#17a2b8', fill: false, tension: 0.3 },
+            { label: 'Write KB/s', data: snapshots.map(s => s.disk_write), borderColor: '#e83e8c', fill: false, tension: 0.3 },
+        ]
+    }, false);
+
+    // Network chart
+    createOrUpdateChart(`chart-net-${safeId}`, {
+        labels,
+        datasets: [
+            { label: 'Received kbit/s', data: snapshots.map(s => s.net_received), borderColor: '#6f42c1', fill: false, tension: 0.3 },
+            { label: 'Sent kbit/s', data: snapshots.map(s => s.net_sent), borderColor: '#20c997', fill: false, tension: 0.3 },
+        ]
+    }, false);
+}
+
+function createOrUpdateChart(canvasId, chartData, dualAxis) {
+    // Destroy existing chart if present
+    if (historyCharts[canvasId]) {
+        historyCharts[canvasId].destroy();
+    }
+
+    const canvas = document.getElementById(canvasId);
+    if (!canvas) return;
+
+    const config = {
+        type: 'line',
+        data: chartData,
+        options: {
+            responsive: true,
+            interaction: { mode: 'index', intersect: false },
+            plugins: { legend: { position: 'bottom' } },
+            scales: {
+                x: { display: true, ticks: { maxTicksAuto: 10, maxRotation: 45 } },
+                y: { display: true, position: 'left' },
+            }
+        }
+    };
+
+    if (dualAxis) {
+        config.options.scales.y1 = { display: true, position: 'right', grid: { drawOnChartArea: false } };
+    }
+
+    historyCharts[canvasId] = new Chart(canvas, config);
+}
+
+function switchTab(safeId, tab) {
+    // Hide all tabs for this machine
+    document.querySelectorAll(`#history-card-${safeId} .tab-content`).forEach(el => el.style.display = 'none');
+    document.querySelectorAll(`#history-card-${safeId} .tab-btn`).forEach(el => el.classList.remove('active'));
+    // Show selected tab
+    document.getElementById(`tab-${tab}-${safeId}`).style.display = 'block';
+    event.target.classList.add('active');
+}
+
+// =========================================================================
+// ADMIN: Cluster Comparison Bar Charts
+// =========================================================================
+let cpuComparisonChart = null;
+let memComparisonChart = null;
+
+async function fetchComparison() {
+    if (!IS_ADMIN) return;
+    try {
+        const resp = await fetch('/api/cluster/comparison');
+        if (!resp.ok) return;
+        const data = await resp.json();
+
+        const labels = data.machines.map(m => m.ip_address);
+        const cpuData = data.machines.map(m => m.cpu_percent);
+        const memData = data.machines.map(m => m.mem_percent);
+
+        // CPU comparison
+        if (cpuComparisonChart) cpuComparisonChart.destroy();
+        cpuComparisonChart = new Chart(document.getElementById('chart-cpu-comparison'), {
+            type: 'bar',
+            data: {
+                labels,
+                datasets: [{ label: 'CPU %', data: cpuData,
+                    backgroundColor: cpuData.map(v => severityColor(v) + '99') }]
+            },
+            options: { responsive: true, plugins: { legend: { display: false }, title: { display: true, text: 'Average CPU Usage by Machine' } },
+                scales: { y: { beginAtZero: true, max: 100 } } }
+        });
+
+        // Memory comparison
+        if (memComparisonChart) memComparisonChart.destroy();
+        memComparisonChart = new Chart(document.getElementById('chart-mem-comparison'), {
+            type: 'bar',
+            data: {
+                labels,
+                datasets: [{ label: 'Memory %', data: memData,
+                    backgroundColor: memData.map(v => severityColor(v) + '99') }]
+            },
+            options: { responsive: true, plugins: { legend: { display: false }, title: { display: true, text: 'Average Memory Usage by Machine' } },
+                scales: { y: { beginAtZero: true, max: 100 } } }
+        });
+    } catch (err) {
+        console.error('Failed to fetch comparison:', err);
+    }
+}
+
+// =========================================================================
+// ADMIN: Manual Collection Trigger
+// =========================================================================
+async function triggerCollection() {
+    const btn = document.getElementById('btn-collect');
+    btn.disabled = true;
+    btn.textContent = 'Collecting...';
+    try {
+        await fetch('/api/collect', { method: 'POST' });
+        btn.textContent = 'Done!';
+        setTimeout(() => { btn.textContent = 'Collect Now'; btn.disabled = false; }, 2000);
+        // Refresh data after collection
+        fetchRealtime();
+        if (IS_ADMIN) { fetchHistory(); fetchComparison(); }
+    } catch (err) {
+        btn.textContent = 'Error';
+        setTimeout(() => { btn.textContent = 'Collect Now'; btn.disabled = false; }, 2000);
+    }
+}
+
+// =========================================================================
+// TIME RANGE SELECTOR (Admin)
+// =========================================================================
+if (IS_ADMIN) {
+    document.querySelectorAll('.range-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+            document.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            currentRange = btn.dataset.range;
+            fetchHistory();
+        });
+    });
+}
+
+// =========================================================================
+// INITIALIZATION & REFRESH LOOP
+// =========================================================================
+fetchRealtime();
+setInterval(fetchRealtime, REFRESH_INTERVAL);
+
+if (IS_ADMIN) {
+    // Delay admin fetches slightly so realtime data (and machineIPs) loads first
+    setTimeout(() => {
+        fetchHistory();
+        fetchComparison();
+    }, 2000);
+
+    // Refresh admin data every 60 seconds (less frequent than realtime)
+    setInterval(() => { fetchHistory(); fetchComparison(); }, 60000);
+}
+</script>
+{% endblock %}

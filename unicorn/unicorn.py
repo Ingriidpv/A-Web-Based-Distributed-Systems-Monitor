@@ -1,10 +1,13 @@
-from .flask_app import app  # Import the Flask app
+"""Entry point for the unicorn application."""
 
-def create_unix_server(flask_app, socket_path="/tmp/flask.sock"):
-    pass # Implement this function
+from .flask_app import create_app
+
 
 def main():
-    create_unix_server(app)
+    """Run the Flask development server."""
+    app = create_app()
+    app.run(host='0.0.0.0', port=5000, debug=True)
+
 
 if __name__ == "__main__":
     main()
